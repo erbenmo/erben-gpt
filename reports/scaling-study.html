@@ -1634,7 +1634,7 @@ function addPanel(parent,key,{budget=false,learning=false,learningAxis='compute'
  const note=document.createElement('p');note.className='stage-intro';note.textContent='Each point uses a different parameter count: the best tested model size for that compute budget. This compares the best allocation at each budget, not one fixed model trained for longer.';panel.querySelector('h3').after(note);
  }
  if(learning&&learningAxis==='compute'){
- const note=document.createElement('p');note.className='stage-intro';note.textContent='Observation from the original ¼C–4C comparison: the 4C model has the highest validation loss among all the models during the early part of training. This is probably because we picked the optimal parameter count for each given compute budget.';panel.append(note);
+ const note=document.createElement('p');note.className='stage-intro';note.textContent='The 32C model has higher validation loss early in training than models trained for smaller compute budgets. This is most likely because, for each fixed compute budget, we selected the best-tested parameter count to minimize the final loss.';panel.append(note);
  }
  const controls=panel.querySelector('.chart-controls');let choose,metric;
  if(budget)choose=dropdown(controls,'Compute budget',[...budgets.map((b,i)=>[b,budgetNames[i]]),['all','All budgets']],'all');
