@@ -1529,7 +1529,7 @@ Here, <strong>C = 6,685,202,495,569,920 FLOPs ≈ 6.685 × 10<sup>15</sup> FLOPs
 <p>Shared 2B-token pool · 4 layers · 6 heads · sequence length 256.</p></header>
 <div id="main-plots">
 <section class="study-stage" id="stage-allocation"><h2>Stage 1 · Find the best parameter × token mix at fixed compute</h2>
-<p class="stage-intro">For each budget, vary model size and the number of training tokens while keeping compute approximately fixed. Compare final validation loss to find the best tested allocation.</p>
+<p class="stage-intro">At a fixed compute budget, there’s a tradeoff between parameter count and training token count. A model with more parameters costs more to train per token, so it can train on fewer tokens. For each compute budget, we tested different combinations to find the one with the lowest final validation loss.</p>
 <div id="allocation-plots"></div>
 <h3>Best tested allocation at each budget</h3><div class="table-scroll"><table class="winner-table"><thead><tr><th>Compute budget</th><th>Parameters</th><th>Training tokens</th><th>FLOPs/token</th><th>Actual FLOPs</th><th>Validation loss</th></tr></thead><tbody id="winner-rows"></tbody></table></div>
 <p class="stage-intro">Actual FLOPs = training tokens × measured FLOPs/token. The charts below summarize the best tested model size and training-token count for each compute budget.</p><div id="allocation-summary-plots"></div>
@@ -1654,7 +1654,14 @@ const allocation=document.getElementById('allocation-plots');
 addPanel(allocation,'fixed',{budget:true});
 for(const w of winners){const tr=document.createElement('tr');for(const value of [w.budget,w.parameters.toLocaleString('en-US'),w.tokens.toLocaleString('en-US'),w.flops_per_token.toLocaleString('en-US'),BigInt(w.actual_flops).toLocaleString('en-US'),w.loss.toFixed(6)]){const td=document.createElement('td');td.textContent=value;tr.append(td)}document.getElementById('winner-rows').append(tr)}
 const allocationSummary=document.getElementById('allocation-summary-plots');
-for(const key of ['model','data'])addPanel(allocationSummary,key);
+addPanel(allocationSummary,'model');
+allocationSummary.insertAdjacentHTML('beforeend', `
+<h3>Model size prediction error</h3>
+<p class="chart-description">For each row, we fit the power law using only smaller budgets. Absolute error is the percentage difference from the best tested parameter count.</p>
+<div class="table-scroll"><table class="winner-table" style="font-variant-numeric:tabular-nums;white-space:nowrap">
+<thead><tr><th>Target budget</th><th>Budgets used for fit</th><th>Predicted size</th><th>Best tested size</th><th>Absolute error</th></tr></thead>
+<tbody id="prediction-rows"><tr><th scope='row'>2C</th><td>¼C–C</td><td>26.87M</td><td>16.17M</td><td>66.2%</td></tr><tr><th scope='row'>4C</th><td>¼C–2C</td><td>29.10M</td><td>21.79M</td><td>33.5%</td></tr><tr><th scope='row'>8C</th><td>¼C–4C</td><td>35.68M</td><td>30.03M</td><td>18.8%</td></tr><tr><th scope='row'>16C</th><td>¼C–8C</td><td>46.39M</td><td>40.05M</td><td>15.8%</td></tr><tr><th scope='row'>32C</th><td>¼C–16C</td><td>60.70M</td><td>64.24M</td><td>5.5%</td></tr></tbody></table></div>`);
+addPanel(allocationSummary,'data');
 const scaling=document.getElementById('scaling-plots');
 addPanel(scaling,'learning',{learning:true});
 addPanel(scaling,'loss');
