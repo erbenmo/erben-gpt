@@ -8,26 +8,24 @@ from statistics import mean
 
 import numpy as np
 import torch
-from erbengpt import LanguageModel, ModelConfig
+from erbengpt import CombinedOptimizer, LanguageModel, ModelConfig
+from erbengptoptimizer import OptimizerConfig
 from erbentokenizer import SEP, build_input_and_target
 from tokenizers import Tokenizer
-from torch.optim.adamw import AdamW
 from torch.optim.lr_scheduler import (
-    CosineAnnealingLR,
-    LinearLR,
     LRScheduler,
-    SequentialLR,
 )
 from torch.utils.flop_counter import FlopCounterMode
 
 
 class TrainingConfig:
     def __init__(self, data_dir, run_dir, total_steps, job_steps,
-                 descent_batch = 4, training_batch_size = 8, use_bf16 = False, count_flops = False, seed = 42):
+                 optimizer_config: OptimizerConfig, descent_batch, training_batch_size, use_bf16, count_flops, seed):
         self.data_dir = data_dir
         self.run_dir = run_dir
         self.total_steps = total_steps
         self.job_steps = job_steps
+        self.optimizer_config = optimizer_config
         self.descent_batch = descent_batch               # how many training batch to accumulate before running gradient descent
         self.training_batch_size = training_batch_size   # size of training batch, the "B"
         self.use_bf16 = use_bf16                         # use bf16 for computation (weight is still stored as fp32)
@@ -41,10 +39,11 @@ class TrainingConfig:
         return self.run_dir + "/" + "metrics.jsonl"
 
 class TrainingMetrics:
-    def __init__(self, metrics_file, completed_updates, last_lr, training_tokens, training_duration_ms, val_tokens, val_loss):
+    def __init__(self, metrics_file, completed_updates, adam_lr, muon_lr, training_tokens, training_duration_ms, val_tokens, val_loss):
         self.metrics_file = metrics_file
         self.completed_updates = completed_updates # number of times we complete entire forward + backward training
-        self.last_lr = last_lr
+        self.adam_lr = adam_lr
+        self.muon_lr = muon_lr
         self.training_tokens = training_tokens
         self.training_loss = []
         self.validation_loss = 0
@@ -63,9 +62,10 @@ class TrainingMetrics:
         self.training_duration_ms += (current - self.start_time) * 1000
         self.start_time = current
 
-    def update_step(self, train_data_batch, losses, last_lr, flop_counter):
+    def update_step(self, train_data_batch, losses, adam_lr, muon_lr, flop_counter):
         self.completed_updates += 1
-        self.last_lr = last_lr
+        self.adam_lr = adam_lr
+        self.muon_lr = muon_lr
         self.training_loss.extend(losses)
         for (input, _) in train_data_batch:
             B, N = input.shape
@@ -146,39 +146,12 @@ def create_model(tokenizer, max_sequence, feature_count, head_count, layer_count
     model = LanguageModel(config)
     model = model.to(device)
     return model
-    
-def create_adamw_optimizer(model, lr) -> AdamW:
-    # optimizer: AdamW - with weight decay for weight-only parameters
-    matrices = [p for p in model.parameters() if p.requires_grad and p.dim() >= 2]
-    vectors = [p for p in model.parameters() if p.requires_grad and p.dim() <= 1]
-    optimizer = AdamW([
-        {'params': matrices, 'weight_decay': 0.1},
-        {'params': vectors, 'weight_decay': 0.0}
-    ], lr)
 
-    return optimizer
-
-def create_lr_scheduler(optimizer: AdamW, peak_lr, total_iters) -> LRScheduler:
-    # warm up: linear scale up from min to peak
-    start_factor = 0.1
-    min_lr = start_factor * peak_lr
-    end_factor = 1.0
-    warmup_iters = min(200, total_iters - 1)
-    linear_lr = LinearLR(optimizer, start_factor, end_factor, warmup_iters)
-
-    # cosine decay from peak to min
-    cosine_lr = CosineAnnealingLR(optimizer, total_iters - warmup_iters, min_lr)
-
-    # combine both
-    milestones=[warmup_iters]
-    return SequentialLR(optimizer, [linear_lr, cosine_lr], milestones)
-
-def checkpoint(ckpt_file, model: LanguageModel, optimizer: AdamW, lr_scheduler: LRScheduler, metrics: TrainingMetrics):
+def checkpoint(ckpt_file, model: LanguageModel, optimizer: CombinedOptimizer, metrics: TrainingMetrics):
     # checkpoint model weight
     ckpt = model.save()
     ckpt.update({
         'optimizer': optimizer.state_dict(),
-        'lr_scheduler': lr_scheduler.state_dict(),
         'python' : random.getstate(),
         'torch' : torch.get_rng_state(),
         'numpy' : np.random.get_state(),
@@ -238,7 +211,7 @@ def shuffle_training_chunks(train_ids, max_sequence):
     rng.shuffle(chunks)
     return chunks
 
-def train_web_model(config: TrainingConfig, model: LanguageModel, optimizer: AdamW, lr_scheduler: LRScheduler,
+def train_web_model(config: TrainingConfig, model: LanguageModel, optimizer: CombinedOptimizer, lr_scheduler: LRScheduler,
                     train_ids, val_input, val_target, device, metrics: TrainingMetrics):
     # shuffle the chunks of train_ids
     N = model.config.max_sequence
@@ -357,9 +330,9 @@ def train_job(config: TrainingConfig, lr, device, max_sequence, feature_count, h
         model, optimizer, lr_scheduler, metrics = load_checkpoint(config, device, lr, config.total_steps)
     else:
         model = create_model(tokenizer, max_sequence, feature_count, head_count, layer_count, device)
-        optimizer = create_adamw_optimizer(model, lr)
-        lr_scheduler = create_lr_scheduler(optimizer, lr, config.total_steps)
-        metrics = TrainingMetrics(config.metrics_file(), 0, lr_scheduler.get_last_lr(), 0, 0, 0, 0)
+        optimizer = CombinedOptimizer.create(model, config.optimizer_config)
+        metrics = TrainingMetrics(config.metrics_file(), 0, optimizer.adamw_lr_scheduler.get_last_lr(), 
+                                  optimizer.muon_lr_scheduler.get_last_lr(), 0, 0, 0, 0)
 
     if not training:
         return model, tokenizer
@@ -409,6 +382,13 @@ if __name__ == '__main__':
     parser.add_argument("--use-bf16", action = "store_true", help = "use bf16 for forward pass")
     parser.add_argument("--count-flops", action = "store_true", help = "count FLOPs during forward and backward")
     parser.add_argument("--seed", type = int, default = 42, help = "seed for training")
+    ## optimizer config
+    parser.add_argument("--adam-lr", type = float, default = 1e-3, help = "adamw optimizer learning rate")
+    parser.add_argument("--adam-decay", type = float, default = 0.1, help = "adamw optimizer weight decay")
+    parser.add_argument("--use-muon", action = "store_true", help = "use muon optimizer for transformer attention / weight")
+    parser.add_argument("--muon-lr", type = float, default = 1e-3, help = "muon optimizer learning rate")
+    parser.add_argument("--muon-decay", type = float, default = 0.1, help = "muon optimizer weight decay")
+
 
     args = parser.parse_args()
 
@@ -422,7 +402,8 @@ if __name__ == '__main__':
     lr = 1e-3
     load = args.load or args.gen_only
 
-    config = TrainingConfig(args.data_path, args.run_path, args.total_steps, args.job_steps, 
+    optimizer_config = OptimizerConfig(args.adam_lr, args.adam_decay, args.use_muon, args.muon_lr, args.muon_decay, args.total_steps)
+    config = TrainingConfig(args.data_path, args.run_path, args.total_steps, args.job_steps, optimizer_config,
                             args.descent_batch, args.training_batch_size, args.use_bf16, args.count_flops, args.seed)
     model, tokenizer = train_job(config, lr, device, args.max_sequence, args.feature_count, 
                                  args.head_count, args.layer_count, load, not args.gen_only)

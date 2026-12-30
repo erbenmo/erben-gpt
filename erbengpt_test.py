@@ -5,9 +5,11 @@ import time
 import pytest
 import torch
 import torch.nn.functional as F
-from torch.optim.adam import Adam
-
-from erbengpt import LanguageModel, ModelConfig, causal_attention_multi_head
+from erbengpt import (
+    LanguageModel,
+    ModelConfig,
+    causal_attention_multi_head,
+)
 from erbengptname import (
     download_dataset,
     generate,
@@ -18,7 +20,9 @@ from erbengptname import (
     train_naming,
     validate_all,
 )
+from erbengptoptimizer import CombinedOptimizer, OptimizerConfig
 from erbentokenizer import CharacterTokenizer
+from torch.optim.adam import Adam
 
 
 @pytest.fixture
@@ -35,6 +39,11 @@ def tokenizer():
     chars = [chr(c) for c in range(ord('a'), ord('z') + 1)]
     tokenizer = CharacterTokenizer(chars)
     yield tokenizer
+
+@pytest.fixture
+def optimizer_config():
+    config = OptimizerConfig(1e-3, 0.1, True, 2e-3, 0.2, 1000)
+    yield (config)
 
 
 def test_small_model(dataset):
@@ -60,7 +69,7 @@ def test_small_model(dataset):
     loss = validate_all(model, tokenizer, train_data, 8)
     assert 0.291 <= loss <= 0.292
 
-def test_train_model_batch(dataset):
+def test_train_model_batch(dataset, optimizer_config):
     (chars, max_sequence, train_data, _) = dataset
 
     # train_data with 8 names
@@ -70,7 +79,7 @@ def test_train_model_batch(dataset):
     tokenizer = CharacterTokenizer(chars)
     config = ModelConfig(tokenizer.vocab_size, max_sequence)
     model = LanguageModel(config)
-    optimizer = Adam(model.parameters(), lr=1e-3)
+    optimizer = CombinedOptimizer.create(model.parameters(), model.transformers.parameters(), optimizer_config)
     train_batch = 32
 
     loss = validate_all(model, tokenizer, train_data, 8)
@@ -91,6 +100,17 @@ def test_train_model_batch(dataset):
     
     loss = validate_all(model, tokenizer, train_data, 8)
     print(f"loss after batch train: {loss}")
+
+    # now verify save & load of CombinedOptimizer
+    # capcutre current state as source of truth
+    state = copy.deepcopy(optimizer.state_dict())
+    print(state.keys())
+
+    # load another optimizer
+    optimizer2 = CombinedOptimizer.load_state_dict(optimizer.state_dict(), model.parameters(), model.transformers.parameters(), optimizer_config)
+
+    # verify state matches exactly
+    torch.testing.assert_close(state, optimizer2.state_dict(), rtol=0, atol=0) 
 
 def test_causal_mask(tokenizer):
     # compare 2 name with same prefix

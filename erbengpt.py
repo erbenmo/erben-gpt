@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import math
 
 import torch
@@ -183,7 +185,7 @@ class LanguageModel(nn.Module):
             return loss
 
     # run multiple forward run and accumulate gradients, then run gradient descent once
-    def train_batch(self, optimizer, train_data_batch, use_bf16, flopCounter):
+    def train_batch(self, optimizer: CombinedOptimizer, train_data_batch, use_bf16, flopCounter):
         self.train()
         optimizer.zero_grad()
 

@@ -16,7 +16,10 @@ def test_checkpoint_resume_correctness(tmp_path):
     layer_count = 2
     data_path = "data/processed/fineweb-scale"
 
-    config1 = TrainingConfig(data_path, path1, total_steps, total_steps, 4, 8, False)
+    config1 = TrainingConfig(data_path, path1, total_steps, total_steps, 
+                             adam_lr = 1e-3, adam_decay = 0.1, use_muon = True, muon_lr = 1e-3, muon_decay = 0.1,
+                             descent_batch = 4, training_batch_size = 8, use_bf16 = False,
+                             count_flops = False, seed = 42)
     train_job(config1, lr, device, max_sequence, feature_count, head_count, layer_count, 
               load=False, training=True, final_validation=False)
 
@@ -24,7 +27,10 @@ def test_checkpoint_resume_correctness(tmp_path):
     count = 10
     steps = int(total_steps / count)
     path2 = str(tmp_path / "run-2")
-    config2 = TrainingConfig(data_path, path2, total_steps, steps, 4, 8, False)
+    config2 = TrainingConfig(data_path, path2, total_steps, steps, 
+                             adam_lr = 1e-3, adam_decay = 0.1, use_muon = True, muon_lr = 1e-3, muon_decay = 0.1,
+                             descent_batch = 4, training_batch_size = 8, use_bf16 = False,
+                             count_flops = False, seed = 42)
     for i in range(count):
         load = i > 0
         train_job(config2, lr, device, max_sequence, feature_count, head_count, layer_count,
