@@ -20,11 +20,30 @@ from erbengptoptimizer import CombinedOptimizer, OptimizerConfig
 from erbentokenizer import CharacterTokenizer
 
 
-@pytest.fixture
-def optimizer_config():
-    config = OptimizerConfig(1e-3, 0.1, True, 2e-3, 0.2, 1000)
+@pytest.fixture(params=[True, False])
+def optimizer_config(request):
+    config = OptimizerConfig(1e-3, 0.1, request.param, 2e-3, 0.2, 1000)
     yield (config)
 
+def test_optimizer(dataset, optimizer_config):
+    (chars, max_sequence, _, _) = dataset
+    
+    # train on 8 dataset, validate all
+    tokenizer = CharacterTokenizer(chars)
+    config = ModelConfig(tokenizer.vocab_size, max_sequence)
+    model = LanguageModel(config)
+    optimizer = CombinedOptimizer.create(list(model.parameters()), list(model.transformers.parameters()), optimizer_config)
+
+    # verify that each parameter is assigned to one optimizer
+    p_set = {p for p in model.parameters() if p.requires_grad}
+
+    adam_params = { p for group in optimizer.adamw.param_groups for p in group["params"]}
+    muon_params = { p for group in optimizer.muon.param_groups for p in group["params"]}
+    assert adam_params.isdisjoint(muon_params)
+    assert p_set == adam_params.union(muon_params)
+
+    for p in muon_params:
+        assert p.dim() == 2
 
 def test_train_model_batch(dataset, optimizer_config):
     (chars, max_sequence, train_data, _) = dataset
@@ -36,7 +55,7 @@ def test_train_model_batch(dataset, optimizer_config):
     tokenizer = CharacterTokenizer(chars)
     config = ModelConfig(tokenizer.vocab_size, max_sequence)
     model = LanguageModel(config)
-    optimizer = CombinedOptimizer.create(model.parameters(), model.transformers.parameters(), optimizer_config)
+    optimizer = CombinedOptimizer.create(list(model.parameters()), list(model.transformers.parameters()), optimizer_config)
     train_batch = 32
 
     loss = validate_all(model, tokenizer, train_data, 8)
@@ -64,10 +83,17 @@ def test_train_model_batch(dataset, optimizer_config):
     print(state.keys())
 
     # load another optimizer
-    optimizer2 = CombinedOptimizer.load_state_dict(optimizer.state_dict(), model.parameters(), model.transformers.parameters(), optimizer_config)
+    optimizer2 = CombinedOptimizer.load(optimizer.state_dict(), list(model.parameters()), list(model.transformers.parameters()), optimizer_config)
 
     # verify state matches exactly
     torch.testing.assert_close(state, optimizer2.state_dict(), rtol=0, atol=0) 
+
+    # check zero_grad clears the gradient
+    gradient_count = sum(p.numel() for p in model.parameters() if p.grad is not None)
+    assert gradient_count > 0
+    optimizer.zero_grad()
+    gradient_count = sum(p.numel() for p in model.parameters() if p.grad is not None)
+    assert gradient_count == 0
 
 def test_causal_mask(tokenizer):
     # compare 2 name with same prefix

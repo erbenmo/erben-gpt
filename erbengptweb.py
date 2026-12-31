@@ -8,24 +8,25 @@ from statistics import mean
 
 import numpy as np
 import torch
-from erbengpt import CombinedOptimizer, LanguageModel, ModelConfig
-from erbengptoptimizer import OptimizerConfig
+from erbengpt import LanguageModel, ModelConfig
+from erbengptoptimizer import CombinedOptimizer, OptimizerConfig
 from erbentokenizer import SEP, build_input_and_target
 from tokenizers import Tokenizer
-from torch.optim.lr_scheduler import (
-    LRScheduler,
-)
 from torch.utils.flop_counter import FlopCounterMode
 
 
 class TrainingConfig:
     def __init__(self, data_dir, run_dir, total_steps, job_steps,
-                 optimizer_config: OptimizerConfig, descent_batch, training_batch_size, use_bf16, count_flops, seed):
+                 optimizer_config, descent_batch, training_batch_size, use_bf16, count_flops, seed):
         self.data_dir = data_dir
         self.run_dir = run_dir
         self.total_steps = total_steps
         self.job_steps = job_steps
-        self.optimizer_config = optimizer_config
+        self.optimizer_config: OptimizerConfig = (
+            OptimizerConfig(**optimizer_config)
+            if isinstance(optimizer_config, dict)
+            else optimizer_config
+        )
         self.descent_batch = descent_batch               # how many training batch to accumulate before running gradient descent
         self.training_batch_size = training_batch_size   # size of training batch, the "B"
         self.use_bf16 = use_bf16                         # use bf16 for computation (weight is still stored as fp32)
@@ -39,11 +40,11 @@ class TrainingConfig:
         return self.run_dir + "/" + "metrics.jsonl"
 
 class TrainingMetrics:
-    def __init__(self, metrics_file, completed_updates, adam_lr, muon_lr, training_tokens, training_duration_ms, val_tokens, val_loss):
+    def __init__(self, metrics_file, completed_updates, optimizer: CombinedOptimizer, training_tokens, training_duration_ms, val_tokens, val_loss):
         self.metrics_file = metrics_file
         self.completed_updates = completed_updates # number of times we complete entire forward + backward training
-        self.adam_lr = adam_lr
-        self.muon_lr = muon_lr
+        self.adam_lr = optimizer.adamw_lr_scheduler.get_last_lr()
+        self.muon_lr = optimizer.muon_lr_scheduler.get_last_lr()
         self.training_tokens = training_tokens
         self.training_loss = []
         self.validation_loss = 0
@@ -62,10 +63,10 @@ class TrainingMetrics:
         self.training_duration_ms += (current - self.start_time) * 1000
         self.start_time = current
 
-    def update_step(self, train_data_batch, losses, adam_lr, muon_lr, flop_counter):
+    def update_step(self, train_data_batch, losses, optimizer: CombinedOptimizer, flop_counter):
         self.completed_updates += 1
-        self.adam_lr = adam_lr
-        self.muon_lr = muon_lr
+        self.adam_lr = optimizer.adamw_lr_scheduler.get_last_lr()
+        self.muon_lr = optimizer.muon_lr_scheduler.get_last_lr()
         self.training_loss.extend(losses)
         for (input, _) in train_data_batch:
             B, N = input.shape
@@ -99,7 +100,8 @@ class TrainingMetrics:
     def state_dict(self):
         state = {
             "completed_updates": self.completed_updates,
-            "learning_rate": self.last_lr,
+            "adamw_learning_rate": self.adam_lr,
+            "muon_learning_rate": self.muon_lr,
             "training_tokens": self.training_tokens,
             "training_loss": self.training_loss,
             "validation_loss": self.validation_loss,
@@ -174,15 +176,11 @@ def checkpoint(ckpt_file, model: LanguageModel, optimizer: CombinedOptimizer, me
     # checkpoint metrics.jsonl
     metrics.flush_event()
 
-def load_checkpoint(config: TrainingConfig, device, lr, total_iters) -> tuple[LanguageModel, AdamW, LRScheduler, TrainingMetrics]:
+def load_checkpoint(config: TrainingConfig, device) -> tuple[LanguageModel,CombinedOptimizer, TrainingMetrics]:
     ckpt = torch.load(config.checkpoint_file(), 'cpu', weights_only = False)
     model = LanguageModel.load(ckpt).to(device)
-    optimizer = create_adamw_optimizer(model, lr)
-    # creating scheduler will overwrite the learning rate in optimizer
-    # so do it first, then reload the optimizer learning rate from checkpoint
-    lr_scheduler = create_lr_scheduler(optimizer, lr, total_iters)
-    optimizer.load_state_dict(ckpt['optimizer'])
-    lr_scheduler.load_state_dict(ckpt['lr_scheduler'])
+    
+    optimizer = CombinedOptimizer.load(ckpt['optimizer'], list(model.parameters()), list(model.transformers.parameters()), config.optimizer_config)
 
     # load random state last, so that random state doesn't get updated again by
     # things like creating a new model with random weights
@@ -198,11 +196,10 @@ def load_checkpoint(config: TrainingConfig, device, lr, total_iters) -> tuple[La
     training_tokens = ckpt['training_tokens']
     training_duration_ms = ckpt['training_duration_ms']
 
-    metrics = TrainingMetrics(config.metrics_file(), completed_steps, lr_scheduler.get_last_lr(),
-                              training_tokens, training_duration_ms, 0, 0)
+    metrics = TrainingMetrics(config.metrics_file(), completed_steps, optimizer, training_tokens, training_duration_ms, 0, 0)
 
     print(f"Loaded checkpoint: {config.checkpoint_file()}")
-    return model, optimizer, lr_scheduler, metrics
+    return model, optimizer, metrics
 
 def shuffle_training_chunks(train_ids, max_sequence):
     chunk_count = int((len(train_ids) - 1) / max_sequence) # minus 1 because we peek ahead by 1 token for target
@@ -211,7 +208,7 @@ def shuffle_training_chunks(train_ids, max_sequence):
     rng.shuffle(chunks)
     return chunks
 
-def train_web_model(config: TrainingConfig, model: LanguageModel, optimizer: CombinedOptimizer, lr_scheduler: LRScheduler,
+def train_web_model(config: TrainingConfig, model: LanguageModel, optimizer: CombinedOptimizer,
                     train_ids, val_input, val_target, device, metrics: TrainingMetrics):
     # shuffle the chunks of train_ids
     N = model.config.max_sequence
@@ -235,9 +232,7 @@ def train_web_model(config: TrainingConfig, model: LanguageModel, optimizer: Com
             train_data_batch.append((torch.stack(inputs), torch.stack(target)))
         flop_counter = FlopCounterMode(display=False) if config.count_flops else contextlib.nullcontext()
         losses = model.train_batch(optimizer, train_data_batch, config.use_bf16, flop_counter)
-        last_lr = lr_scheduler.get_last_lr()
-        lr_scheduler.step()
-        metrics.update_step(train_data_batch, losses, last_lr, flop_counter)
+        metrics.update_step(train_data_batch, losses, optimizer, flop_counter)
 
         if metrics.completed_updates % 100 == 0 or step == config.job_steps - 1:
             val_loss = validate(model, val_input, val_target, config.use_bf16)
@@ -246,7 +241,7 @@ def train_web_model(config: TrainingConfig, model: LanguageModel, optimizer: Com
 
         # checkpoint periodically
         if metrics.completed_updates % 1000 == 0 or step == config.job_steps - 1:
-            checkpoint(config.checkpoint_file(), model, optimizer, lr_scheduler, metrics)
+            checkpoint(config.checkpoint_file(), model, optimizer, metrics)
 
     return metrics
 
@@ -268,9 +263,9 @@ def save_training_config(training_config: TrainingConfig, model: LanguageModel, 
                 raise ValueError(f"Resume Training Config doesn't match original config: {vars(training_config)}, existing: {vars(existing_training_config)}")
             return
     
-    print(f"config: {json.dumps(config, indent=2)}")
+    print(f"config: {json.dumps(config, indent=2, default=vars)}")
     with open(file, "w") as f:
-        json.dump(config, f, indent=2)
+        json.dump(config, f, indent=2, default=vars)
 
 # large scale validation on 1M tokens after training
 def post_training_validation(training_config: TrainingConfig, model: LanguageModel, val_ids, val_batch, device):
@@ -327,12 +322,11 @@ def train_job(config: TrainingConfig, lr, device, max_sequence, feature_count, h
     tokenizer = Tokenizer.from_file(file)
 
     if load:
-        model, optimizer, lr_scheduler, metrics = load_checkpoint(config, device, lr, config.total_steps)
+        model, optimizer, metrics = load_checkpoint(config, device)
     else:
         model = create_model(tokenizer, max_sequence, feature_count, head_count, layer_count, device)
-        optimizer = CombinedOptimizer.create(model, config.optimizer_config)
-        metrics = TrainingMetrics(config.metrics_file(), 0, optimizer.adamw_lr_scheduler.get_last_lr(), 
-                                  optimizer.muon_lr_scheduler.get_last_lr(), 0, 0, 0, 0)
+        optimizer = CombinedOptimizer.create(list(model.parameters()), list(model.transformers.parameters()), config.optimizer_config)
+        metrics = TrainingMetrics(config.metrics_file(), 0, optimizer, 0, 0, 0, 0)
 
     if not training:
         return model, tokenizer
@@ -352,7 +346,7 @@ def train_job(config: TrainingConfig, lr, device, max_sequence, feature_count, h
                                                    random.Random(42))
 
     # train and save the initial model
-    metrics = train_web_model(config, model, optimizer, lr_scheduler, train_ids, val_input, val_target, 
+    metrics = train_web_model(config, model, optimizer, train_ids, val_input, val_target, 
                                 device, metrics)
     if final_validation:
         metrics.final_val_loss, metrics.final_val_tokens = post_training_validation(config, model, val_ids, val_batch, device)

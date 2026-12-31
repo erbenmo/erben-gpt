@@ -70,11 +70,12 @@ class CombinedOptimizer:
     # Muon/AdamW for 2d matrix in transformer: attention & MLP weight
     # AdamW optimizer for 1d vector like bias
     @staticmethod
-    def create(model_parameters: Iterator[Parameter], transformer_parameters: Iterator[Parameter], 
-               config: OptimizerConfig) -> CombinedOptimizer:
+    def create(model_parameters: list[Parameter], transformer_parameters: list[Parameter], config: OptimizerConfig) -> CombinedOptimizer:
         if config.use_muon:
             muon_params = [p for p in transformer_parameters if p.requires_grad and p.dim() >= 2]
-            muon_set = set(muon_params)
+        else:
+            muon_params = []
+        muon_set = set(muon_params)
         
         adam_matrices = [p for p in model_parameters if p.requires_grad and p.dim() >= 2 and p not in muon_set]
         adam_vectors = [p for p in model_parameters if p.requires_grad and p.dim() <= 1]
@@ -92,11 +93,14 @@ class CombinedOptimizer:
         return CombinedOptimizer(adam, adam_scheduler, muon, muon_scheduler)
 
     @staticmethod
-    def load_state_dict(state, model_parameters: Iterator[Parameter], transformer_parameters: Iterator[Parameter], 
-                        config: OptimizerConfig) -> CombinedOptimizer:
+    def load(state, model_parameters: list[Parameter], transformer_parameters: list[Parameter], config: OptimizerConfig) -> CombinedOptimizer:
+        # order is important. we want to create lr schduler before loading the optimizer (with LR) from checkpoint. because:
+        # 1) creating lr scheduler will reset optimizer's LR. Loading optimizer from checkpoint will correct the value
+        # 2) loading scheduler from checkpoint in the end will update the lr in scheduler, but it does not update lr in optimizer (which seems stupid)
         optimizer = CombinedOptimizer.create(model_parameters, transformer_parameters, config)
         optimizer.adamw.load_state_dict(state['adamw'])
         optimizer.adamw_lr_scheduler.load_state_dict(state['adamw_lr_scheduler'])
         optimizer.muon.load_state_dict(state['muon'])
         optimizer.muon_lr_scheduler.load_state_dict(state['muon_lr_scheduler'])
+
         return optimizer
