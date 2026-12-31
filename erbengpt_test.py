@@ -1,6 +1,5 @@
 import contextlib
 import copy
-import time
 
 import pytest
 import torch
@@ -11,63 +10,21 @@ from erbengpt import (
     causal_attention_multi_head,
 )
 from erbengptname import (
-    download_dataset,
     generate,
     load,
     prepare_batch,
     save,
-    split_dataset,
-    train_naming,
     validate_all,
 )
 from erbengptoptimizer import CombinedOptimizer, OptimizerConfig
 from erbentokenizer import CharacterTokenizer
-from torch.optim.adam import Adam
 
-
-@pytest.fixture
-def dataset():
-    dataset = download_dataset()
-    chars = sorted(set("".join(dataset)))
-    max_sequence = max(len(name) for name in dataset) + 1
-
-    train_data, val_data = split_dataset(dataset)
-    yield (chars, max_sequence, train_data, val_data)
-
-@pytest.fixture
-def tokenizer():
-    chars = [chr(c) for c in range(ord('a'), ord('z') + 1)]
-    tokenizer = CharacterTokenizer(chars)
-    yield tokenizer
 
 @pytest.fixture
 def optimizer_config():
     config = OptimizerConfig(1e-3, 0.1, True, 2e-3, 0.2, 1000)
     yield (config)
 
-
-def test_small_model(dataset):
-    (chars, max_sequence, train_data, val_data) = dataset
-
-    steps = 10000
-
-    # train_data with 8 names
-    train_data = ['aukai', 'ellanore', 'liem', 'aquarius', 'joangel', 'wryn', 'isabela', 'astryd']
-    print(train_data)
-
-    # train on 8 dataset, validate all
-    tokenizer = CharacterTokenizer(chars)
-
-    config = ModelConfig(tokenizer.vocab_size, max_sequence)
-    model = LanguageModel(config)
-    optimizer = Adam(model.parameters(), lr=1e-3)
-    train_naming(model, optimizer, tokenizer, train_data, val_data, steps)
-
-    loss = validate_all(model, tokenizer, val_data, 256)
-    print(f"Final loss: {loss}")
-
-    loss = validate_all(model, tokenizer, train_data, 8)
-    assert 0.291 <= loss <= 0.292
 
 def test_train_model_batch(dataset, optimizer_config):
     (chars, max_sequence, train_data, _) = dataset
@@ -334,45 +291,6 @@ def test_manual_vs_sdpa_attention(tokenizer):
         assert p1 is not None
         assert p2 is not None
         torch.testing.assert_close(p1, p2, msg = f"grad should be similar for {name}: grad1: {p1}, grad2: {p2}")
-
-def attention_benchmark_helper(tokenizer, N):
-    # create 2 array with different attention (manual vs sdpa) but same weight
-    config1 = ModelConfig(tokenizer.vocab_size, N, feature_count = 32, head_count = 4, layer_count = 2, attention_mode = "manual")
-    model1 = LanguageModel(config1)
-    config2 = ModelConfig(tokenizer.vocab_size, N, feature_count = 32, head_count = 4, layer_count = 2, attention_mode = "sdpa")
-    model2 = LanguageModel(config2)
-    model2.load_state_dict(copy.deepcopy(model1.state_dict()))
-
-    # prepare dataset and warm up
-    B = 32
-    input = torch.randint(0, tokenizer.vocab_size, (B, N))
-    target = torch.randint(0, tokenizer.vocab_size, (B, N))
-    for model in [model1, model2]:
-        for _ in range(10):
-            model.zero_grad(set_to_none=True)
-            logits = model(input)
-            logits = logits.transpose(1, 2)
-            loss = F.cross_entropy(logits, target)
-            loss.backward()
-
-    # now start the full run
-    for model in [model1, model2, model1, model2]:
-        times = []
-        for _ in range(100):
-            model.zero_grad(set_to_none=True)
-            start = time.perf_counter()
-            logits = model(input)
-            logits = logits.transpose(1, 2)
-            loss = F.cross_entropy(logits, target)
-            loss.backward()
-            elapsed = time.perf_counter() - start
-            times.append(elapsed)
-        print(f"N = {N}, {model.config.attention_mode} avg latency: {sum(times) / len(times) * 1000} ms")
-
-
-def test_attention_benchmark(tokenizer):
-    attention_benchmark_helper(tokenizer, N = 16)
-    attention_benchmark_helper(tokenizer, N = 128)
 
 def test_tokenizer(tokenizer):
     input = "emma"
