@@ -20,10 +20,10 @@ from erbengptoptimizer import CombinedOptimizer, OptimizerConfig
 from erbentokenizer import CharacterTokenizer
 
 
-@pytest.fixture(params=[True, False])
+@pytest.fixture(params=["adamw", "muon", "sgd"])
 def optimizer_config(request):
-    config = OptimizerConfig(1e-3, 0.1, request.param, 2e-3, 0.2, 1000)
-    yield (config)
+    return OptimizerConfig(1e-3, 0.1, request.param == "muon", 2e-3, 0.2, 1000,
+                           use_sgd=request.param == "sgd")
 
 def test_optimizer(dataset, optimizer_config):
     (chars, max_sequence, _, _) = dataset
@@ -38,12 +38,50 @@ def test_optimizer(dataset, optimizer_config):
     p_set = {p for p in model.parameters() if p.requires_grad}
 
     adam_params = { p for group in optimizer.adamw.param_groups for p in group["params"]}
-    muon_params = { p for group in optimizer.muon.param_groups for p in group["params"]}
-    assert adam_params.isdisjoint(muon_params)
-    assert p_set == adam_params.union(muon_params)
+    matrices = {p for p in model.transformers.parameters() if p.requires_grad and p.dim() == 2}
+    if optimizer_config.use_sgd:
+        assert isinstance(optimizer.sgd, torch.optim.SGD)
+        assert optimizer.muon is None
+        assert optimizer.sgd.param_groups[0]["momentum"] == 0.9
+        other = optimizer.sgd
+    elif optimizer_config.use_muon:
+        assert isinstance(optimizer.muon, torch.optim.Muon)
+        assert optimizer.sgd is None
+        other = optimizer.muon
+    else:
+        assert optimizer.muon is optimizer.sgd is None
+        assert adam_params == p_set
+        return
 
-    for p in muon_params:
-        assert p.dim() == 2
+    assert {p for group in other.param_groups for p in group["params"]} == matrices
+    assert adam_params == p_set - matrices
+
+
+def test_optimizer_modes_are_exclusive():
+    with pytest.raises(ValueError, match="either Muon or SGD"):
+        OptimizerConfig(1e-3, 0.1, True, 2e-3, 0.2, 1000, use_sgd=True)
+
+
+def test_sgd_updates_only_transformer_matrices():
+    matrix = torch.nn.Parameter(torch.ones(2, 2))
+    bias = torch.nn.Parameter(torch.ones(2))
+    embedding = torch.nn.Parameter(torch.ones(3, 2))
+    config = OptimizerConfig(0.00375, 0.3, False, 0.012, 0.06, 6104,
+                             use_sgd=True, sgd_lr=0.1)
+    optimizer = CombinedOptimizer.create([matrix, bias, embedding], [matrix, bias], config)
+    assert optimizer.adamw.param_groups[0]["weight_decay"] == 0.3
+    assert optimizer.adamw.param_groups[1]["weight_decay"] == 0.0
+    assert optimizer.learning_rates()["adamw_learning_rate"] == pytest.approx([0.000375] * 2)
+
+    # The second gradient is zero, so only momentum can move the matrix.
+    matrix.grad = torch.ones_like(matrix)
+    optimizer.step()
+    torch.testing.assert_close(matrix, torch.full_like(matrix, 0.99))
+    matrix.grad = torch.zeros_like(matrix)
+    second_lr = 0.1 * (0.1 + 0.9 / 200)
+    optimizer.step()
+    torch.testing.assert_close(matrix, torch.full_like(matrix, 0.99 - second_lr * 0.9))
+
 
 def test_train_model_batch(dataset, optimizer_config):
     (chars, max_sequence, train_data, _) = dataset

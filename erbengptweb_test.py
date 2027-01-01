@@ -3,8 +3,8 @@ import pytest
 from erbengptoptimizer import OptimizerConfig
 from erbengptweb import train_job, load_checkpoint, TrainingConfig
 
-@pytest.mark.parametrize("use_muon", [True, False])
-def test_checkpoint_resume_correctness(tmp_path, use_muon):
+@pytest.mark.parametrize("mode", ["adamw", "muon", "sgd"])
+def test_checkpoint_resume_correctness(tmp_path, mode):
     device = torch.device("cpu")
 
     total_steps = 6
@@ -18,8 +18,9 @@ def test_checkpoint_resume_correctness(tmp_path, use_muon):
     layer_count = 2
     data_path = "data/processed/fineweb-scale"
 
-    optimizer_config = OptimizerConfig(adam_lr = 1e-3, adam_decay = 0.1, use_muon = use_muon, 
-                                       muon_lr = 1e-3, muon_decay = 0.1, total_steps = total_steps)
+    optimizer_config = OptimizerConfig(adam_lr = 1e-3, adam_decay = 0.1, use_muon = mode == "muon",
+                                       muon_lr = 1e-3, muon_decay = 0.1, total_steps = total_steps,
+                                       use_sgd=mode == "sgd")
     config1 = TrainingConfig(data_path, path1, total_steps, total_steps, optimizer_config, 
                              descent_batch = 2, training_batch_size = 2, use_bf16 = False, count_flops = False, seed = 42)
     train_job(config1, lr, device, max_sequence, feature_count, head_count, layer_count, 
@@ -46,3 +47,7 @@ def test_checkpoint_resume_correctness(tmp_path, use_muon):
     torch.testing.assert_close(optimizer1.state_dict(), optimizer2.state_dict(), rtol=0, atol=0)
     assert metrics1.completed_updates == metrics2.completed_updates == total_steps
     assert metrics1.training_tokens == metrics2.training_tokens
+    expected = {"adamw_learning_rate"}
+    if mode != "adamw":
+        expected.add("muon_learning_rate" if mode == "muon" else "sgd_learning_rate")
+    assert set(metrics2.learning_rates) == expected

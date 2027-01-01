@@ -43,8 +43,7 @@ class TrainingMetrics:
     def __init__(self, metrics_file, completed_updates, optimizer: CombinedOptimizer, training_tokens, training_duration_ms, val_tokens, val_loss):
         self.metrics_file = metrics_file
         self.completed_updates = completed_updates # number of times we complete entire forward + backward training
-        self.adam_lr = optimizer.adamw_lr_scheduler.get_last_lr()
-        self.muon_lr = optimizer.muon_lr_scheduler.get_last_lr()
+        self.learning_rates = optimizer.learning_rates()
         self.training_tokens = training_tokens
         self.training_loss = []
         self.validation_loss = 0
@@ -65,8 +64,7 @@ class TrainingMetrics:
 
     def update_step(self, train_data_batch, losses, optimizer: CombinedOptimizer, flop_counter):
         self.completed_updates += 1
-        self.adam_lr = optimizer.adamw_lr_scheduler.get_last_lr()
-        self.muon_lr = optimizer.muon_lr_scheduler.get_last_lr()
+        self.learning_rates = optimizer.learning_rates()
         self.training_loss.extend(losses)
         for (input, _) in train_data_batch:
             B, N = input.shape
@@ -100,8 +98,7 @@ class TrainingMetrics:
     def state_dict(self):
         state = {
             "completed_updates": self.completed_updates,
-            "adamw_learning_rate": self.adam_lr,
-            "muon_learning_rate": self.muon_lr,
+            **self.learning_rates,
             "training_tokens": self.training_tokens,
             "training_loss": self.training_loss,
             "validation_loss": self.validation_loss,
@@ -258,6 +255,8 @@ def save_training_config(training_config: TrainingConfig, model: LanguageModel, 
             existing_model_config = ModelConfig.load(existing_config["model_config"])
             if vars(existing_model_config) != vars(model.config):
                 raise ValueError(f"Resume Model Config doesn't match original config: {vars(model.config)}, existing: {vars(existing_model_config)}")
+            # Older configs included the now-removed momentum option.
+            existing_config["training_config"]["optimizer_config"].pop("sgd_momentum", None)
             existing_training_config = TrainingConfig(**existing_config["training_config"])
             if existing_training_config.data_dir != training_config.data_dir or existing_training_config.total_steps != training_config.total_steps:
                 raise ValueError(f"Resume Training Config doesn't match original config: {vars(training_config)}, existing: {vars(existing_training_config)}")
@@ -379,7 +378,11 @@ if __name__ == '__main__':
     ## optimizer config
     parser.add_argument("--adam-lr", type = float, default = 1e-3, help = "adamw optimizer learning rate")
     parser.add_argument("--adam-decay", type = float, default = 0.1, help = "adamw optimizer weight decay")
-    parser.add_argument("--use-muon", action = "store_true", help = "use muon optimizer for transformer attention / weight")
+    transformer = parser.add_mutually_exclusive_group()
+    transformer.add_argument("--use-muon", action="store_true", help="Muon for transformer matrices, AdamW elsewhere")
+    transformer.add_argument("--use-sgd", action="store_true", help="SGD with momentum 0.9 for transformer matrices, AdamW elsewhere")
+    parser.add_argument("--sgd-lr", type=float, default=0.1, help="Peak SGD learning rate")
+    parser.add_argument("--sgd-decay", type=float, default=0.0, help="SGD L2 weight decay")
     parser.add_argument("--muon-lr", type = float, default = 1e-3, help = "muon optimizer learning rate")
     parser.add_argument("--muon-decay", type = float, default = 0.1, help = "muon optimizer weight decay")
 
@@ -396,7 +399,9 @@ if __name__ == '__main__':
     lr = 1e-3
     load = args.load or args.gen_only
 
-    optimizer_config = OptimizerConfig(args.adam_lr, args.adam_decay, args.use_muon, args.muon_lr, args.muon_decay, args.total_steps)
+    optimizer_config = OptimizerConfig(args.adam_lr, args.adam_decay, args.use_muon, args.muon_lr, args.muon_decay, args.total_steps,
+                                       use_sgd=args.use_sgd, sgd_lr=args.sgd_lr,
+                                       sgd_decay=args.sgd_decay)
     config = TrainingConfig(args.data_path, args.run_path, args.total_steps, args.job_steps, optimizer_config,
                             args.descent_batch, args.training_batch_size, args.use_bf16, args.count_flops, args.seed)
     model, tokenizer = train_job(config, lr, device, args.max_sequence, args.feature_count, 
