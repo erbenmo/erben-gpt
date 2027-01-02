@@ -1,10 +1,11 @@
-name: Publish scaling report
+name: Publish research reports
 
 on:
   push:
     branches: [main]
     paths:
       - reports/scaling-study.html
+      - reports/optimizer-study.html
       - .github/workflows/publish-report.yml
   workflow_dispatch:
 
@@ -31,7 +32,7 @@ jobs:
         run: |
           mkdir -p _site/reports
           cp reports/scaling-study.html _site/index.html
-          cp reports/scaling-study.html _site/reports/scaling-study.html
+          cp reports/scaling-study.html reports/optimizer-study.html _site/reports/
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
