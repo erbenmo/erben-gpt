@@ -6,4 +6,7 @@ The project also explores GPT architecture by implementing and training language
 
 Every line of the model and training code is hand-written by me as part of the learning process. The report and deployment tooling were created with AI assistance.
 
-[Read the interactive scaling law study](https://erbenmo.github.io/erben-gpt/).
+## Interactive reports
+
+- [Scaling law study](https://erbenmo.github.io/erben-gpt/) explores how to split a fixed compute budget between model size and training tokens.
+- [AdamW, Muon and SGD](https://erbenmo.github.io/erben-gpt/reports/optimizer-study.html) compares validation loss, training time and estimated model compute across 143 optimizer configurations.
